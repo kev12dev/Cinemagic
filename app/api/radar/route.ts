@@ -13,6 +13,8 @@ type Item = {
   media_type?: string;
 };
 
+type Keyword = { id: number; name: string };
+
 const genres: Record<string, { movie: number; tv: number }> = {
   terror: { movie: 27, tv: 0 },
   horror: { movie: 27, tv: 0 },
@@ -31,6 +33,53 @@ const genres: Record<string, { movie: number; tv: number }> = {
   guerra: { movie: 10752, tv: 10768 },
 };
 
+const concepts: Record<string, string[]> = {
+  acampamento: ["summer camp", "camping"],
+  adolescentes: ["teenager", "teen"],
+  adolescente: ["teenager", "teen"],
+  amigos: ["friendship", "friends"],
+  presos: ["trapped", "survival"],
+  sobrevivencia: ["survival"],
+  investigacao: ["detective", "investigation"],
+  serial: ["serial killer"],
+  assassino: ["serial killer", "murder"],
+  psicologico: ["psychological thriller"],
+  cidade: ["small town"],
+  fantasma: ["ghost", "haunted house"],
+  assombrada: ["haunted house"],
+  zumbi: ["zombie"],
+  vampiro: ["vampire"],
+  viagem: ["time travel"],
+  tempo: ["time travel"],
+  espaco: ["space"],
+  escola: ["high school"],
+  familia: ["family"],
+  vinganca: ["revenge"],
+  guerra: ["war"],
+  desastre: ["disaster"],
+  apocalipse: ["apocalypse"],
+  floresta: ["forest"],
+  ilha: ["island"],
+  natureza: ["wilderness"],
+  amor: ["love"],
+  crime: ["crime"],
+  mafia: ["mafia"],
+  roubo: ["heist"],
+  monstro: ["monster"],
+};
+
+const stopWords = new Set([
+  "um", "uma", "uns", "umas", "de", "da", "do", "das", "dos",
+  "em", "no", "na", "nos", "nas", "com", "sobre", "que", "e",
+  "ou", "para", "por", "a", "o", "os", "as", "me", "quero",
+  "procuro", "filme", "filmes", "serie", "series", "historia",
+  "histórias", "onde", "quando", "muito", "mais", "tipo",
+]);
+
+function normalize(value: string) {
+  return value.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+}
+
 export async function GET(req: NextRequest) {
   const q = req.nextUrl.searchParams.get("q")?.trim();
   const type = req.nextUrl.searchParams.get("type") || "all";
@@ -40,51 +89,116 @@ export async function GET(req: NextRequest) {
   }
 
   try {
-    const normalized = q.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+    const normalized = normalize(q);
     const matched = Object.entries(genres).find(([word]) =>
       normalized.includes(word)
     )?.[1];
 
-    const search = await tmdb<{ results: Item[] }>("/search/multi", {
-      query: q,
-      language: "pt-BR",
-      include_adult: "false",
-    });
+    const words = normalized
+      .replace(/[^a-z0-9\s]/g, " ")
+      .split(/\s+/)
+      .filter((word) => word.length > 2 && !stopWords.has(word));
+
+    const keywordTerms = new Set<string>();
+
+    for (const word of words) {
+      const mapped = concepts[word];
+      if (mapped) mapped.forEach((term) => keywordTerms.add(term));
+    }
+
+    const keywordNames = [...keywordTerms].slice(0, 6);
+
+    const keywordResponses = await Promise.all(
+      keywordNames.map(async (term) => {
+        try {
+          const data = await tmdb<{ results: Keyword[] }>("/search/keyword", {
+            query: term,
+          });
+          return data.results?.slice(0, 2) || [];
+        } catch {
+          return [];
+        }
+      })
+    );
+
+    const keywordIds = [
+      ...new Set(keywordResponses.flat().map((item) => item.id)),
+    ].slice(0, 8);
 
     const tasks: Promise<{ results: Item[] }>[] = [];
 
-    if (type !== "tv" && matched?.movie) {
-      tasks.push(tmdb("/discover/movie", {
-        with_genres: String(matched.movie),
-        language: "pt-BR",
-        sort_by: "popularity.desc",
-        "vote_count.gte": "20",
-      }));
+    const keywordFilter = keywordIds.length
+      ? keywordIds.join("|")
+      : undefined;
+
+    if (type !== "tv") {
+      if (keywordFilter || matched?.movie) {
+        tasks.push(
+          tmdb("/discover/movie", {
+            ...(matched?.movie ? { with_genres: String(matched.movie) } : {}),
+            ...(keywordFilter ? { with_keywords: keywordFilter } : {}),
+            language: "pt-BR",
+            sort_by: "popularity.desc",
+            "vote_count.gte": "5",
+            page: "1",
+          })
+        );
+      }
     }
 
-    if (type !== "movie" && matched?.tv) {
-      tasks.push(tmdb("/discover/tv", {
-        with_genres: String(matched.tv),
+    if (type !== "movie") {
+      if (keywordFilter || matched?.tv) {
+        tasks.push(
+          tmdb("/discover/tv", {
+            ...(matched?.tv ? { with_genres: String(matched.tv) } : {}),
+            ...(keywordFilter ? { with_keywords: keywordFilter } : {}),
+            language: "pt-BR",
+            sort_by: "popularity.desc",
+            "vote_count.gte": "5",
+            page: "1",
+          })
+        );
+      }
+    }
+
+    // Pesquisa direta por título quando não parece uma descrição.
+    const isDescription = keywordNames.length > 0 ||
+      words.length > 4 || normalized.includes("sobre");
+
+    if (!isDescription && !matched) {
+      const search = await tmdb<{ results: Item[] }>("/search/multi", {
+        query: q,
         language: "pt-BR",
-        sort_by: "popularity.desc",
-        "vote_count.gte": "10",
-      }));
+        include_adult: "false",
+      });
+
+      const direct = (search.results || []).filter(
+        (item) => item.media_type === "movie" || item.media_type === "tv"
+      );
+
+      const results = direct
+        .filter((item) => type === "all" || item.media_type === type)
+        .slice(0, 30);
+
+      return NextResponse.json({ results });
     }
 
     const discovered = await Promise.all(tasks);
-    const direct = (search.results || []).filter((item) =>
-      item.media_type === "movie" || item.media_type === "tv"
+
+    const combined = discovered.flatMap((response, index) =>
+      (response.results || []).map((item) => ({
+        ...item,
+        media_type: type === "tv" ? "tv" :
+          type === "movie" ? "movie" :
+          index === 0 && !matched?.tv ? "movie" :
+          item.title ? "movie" : "tv",
+      }))
     );
 
-    const combined = [...direct, ...discovered.flatMap((p) =>
-      p.results.map((item) => ({
-        ...item,
-        media_type: item.title ? "movie" : "tv",
-      }))
-    )];
-
     const unique = Array.from(
-      new Map(combined.map((item) => [`${item.media_type}-${item.id}`, item])).values()
+      new Map(
+        combined.map((item) => [`${item.media_type}-${item.id}`, item])
+      ).values()
     );
 
     const results = unique
